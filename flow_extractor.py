@@ -42,3 +42,4 @@ if __name__ == '__main__':
         collect_flow_stats('s1', 2, 60, 'sdn_flow_stats.csv')
     except KeyboardInterrupt:
         pass
+        

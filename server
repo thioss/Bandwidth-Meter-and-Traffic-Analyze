@@ -1,71 +1,101 @@
+import argparse
+import json
 import socket
-import struct
 import time
-import sys
+import struct
 
-def run_server(host='0.0.0.0', port=5000):
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    server_socket.bind((host, port))
-    print(f"[Server] UDP Traffic Analyzer started on {host}:{port}")
+HDR = struct.Struct("!BII")  # type (0=data,1=fin), seq, total_sent (FIN only)
+DATA, FIN = 0, 1
 
-    received_packets = 0
-    expected_seq = 1
-    lost_packets = 0
-    total_bytes = 0
-    start_time = None
-    first_packet_received = False
 
+def serve_once(sock, idle_timeout):
+    received = 0
+    bytes_rx = 0
+    max_seq = -1
+    total_sent = None
+    first_t = last_t = None
+    interrupted = False
+
+    sock.settimeout(None)  # wait forever for the first packet
     try:
         while True:
-            data, client_addr = server_socket.recvfrom(65535)
-            arrival_time = time.time()
-            packet_size = len(data)
+            try:
+                pkt, _addr = sock.recvfrom(65535)
+            except socket.timeout:
+                break
+            now = time.perf_counter()
+            if len(pkt) < HDR.size:
+                continue
+            typ, seq, total = HDR.unpack_from(pkt)
 
-            if not first_packet_received:
-                start_time = arrival_time
-                first_packet_received = True
-
-            # Unpack header: Sequence Number (Unsigned Int, 4 bytes), Timestamp (Double, 8 bytes)
-            header_format = '!I d'
-            header_size = struct.calcsize(header_format)
-            
-            if packet_size < header_size:
+            if typ == FIN:
+                total_sent = total
+                sock.settimeout(0.5)  # drain any late packets, then finish
                 continue
 
-            seq_num, send_time = struct.unpack(header_format, data[:header_size])
-            received_packets += 1
-            total_bytes += packet_size
-
-            # Check for packet loss/gaps
-            if seq_num > expected_seq:
-                gaps = seq_num - expected_seq
-                lost_packets += gaps
-                print(f"[Server] Gap detected! Expected seq {expected_seq}, got {seq_num}. Lost approx {gaps} packets.")
-            
-            expected_seq = seq_num + 1
-
-            # Print periodic updates every 100 packets
-            if received_packets % 100 == 0:
-                elapsed = arrival_time - start_time
-                throughput_kbps = (total_bytes * 8) / (elapsed * 1000) if elapsed > 0 else 0
-                print(f"[Server] Received: {received_packets} | Lost: {lost_packets} | Throughput: {throughput_kbps:.2f} kbps")
-
+            if first_t is None:
+                first_t = now
+                sock.settimeout(idle_timeout)
+            received += 1
+            bytes_rx += len(pkt)
+            last_t = now
+            max_seq = max(max_seq, seq)
     except KeyboardInterrupt:
-        print("\n[Server] Stopping server and compiling final statistics...")
-        end_time = time.time()
-        total_duration = end_time - start_time if start_time else 0
-        
-        print("\n--- Final Application-Level Statistics ---")
-        print(f"Total Packets Received : {received_packets}")
-        print(f"Total Packets Lost     : {lost_packets}")
-        print(f"Total Bytes Received   : {total_bytes} bytes")
-        print(f"Test Duration          : {total_duration:.2f} seconds")
-        if total_duration > 0:
-            avg_throughput = (total_bytes * 8) / (total_duration * 1000) # kbps
-            print(f"Average Throughput     : {avg_throughput:.2f} kbps ({avg_throughput / 1000:.2f} Mbps)")
-        
-        server_socket.close()
+        interrupted = True
 
-if __name__ == '__main__':
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
-    run_server(port=port)
+    if received == 0:
+        print("No data packets received.", flush=True)
+        return None, interrupted
+
+    sent = total_sent if total_sent is not None else max_seq + 1
+    lost = max(sent - received, 0)
+    duration = (last_t - first_t) if last_t and first_t else 0.0
+    mbps = (bytes_rx * 8 / duration / 1e6) if duration > 0 else 0.0
+
+    result = {
+        "role": "server",
+        "packets_received": received,
+        "packets_sent_reported": sent,
+        "packets_lost": lost,
+        "loss_percent": round(100.0 * lost / sent, 3) if sent else 0.0,
+        "bytes_received": bytes_rx,
+        "duration_s": round(duration, 4),
+        "throughput_mbps": round(mbps, 4),
+        "fin_received": total_sent is not None,
+    }
+    return result, interrupted
+
+
+def main():
+    p = argparse.ArgumentParser(description="UDP measurement server")
+    p.add_argument("--bind", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=5001)
+    p.add_argument("--idle", type=float, default=3.0,
+                   help="seconds of silence before ending a run if FIN is lost")
+    p.add_argument("--out", help="write results to this JSON file")
+    p.add_argument("--loop", action="store_true",
+                   help="keep serving multiple test runs")
+    a = p.parse_args()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Large receive buffer so the OS doesn't drop packets before we read them
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    sock.bind((a.bind, a.port))
+    print(f"[server] listening on {a.bind}:{a.port}", flush=True)
+
+    while True:
+        result, interrupted = serve_once(sock, a.idle)
+        if result:
+            print("[server] ---- results ----", flush=True)
+            for k, v in result.items():
+                print(f"[server] {k}: {v}", flush=True)
+            if a.out:
+                with open(a.out, "w") as f:
+                    json.dump(result, f, indent=2)
+                print(f"[server] saved to {a.out}", flush=True)
+        if interrupted or not a.loop:
+            break
+
+
+if __name__ == "__main__":
+    main()

@@ -1,54 +1,78 @@
+import argparse
+import json
 import socket
 import struct
-import time
 import sys
+import time
 
-def run_client(server_ip, server_port=5000, num_packets=1000, packet_size=1024, rate_pps=100):
-    client_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    
-    header_format = '!I d'
-    header_size = struct.calcsize(header_format)
-    
-    if packet_size < header_size:
-        raise ValueError(f"Packet size must be at least {header_size} bytes to fit headers.")
+HDR = struct.Struct("!BII")  # type (0=data,1=fin), seq, total_sent (FIN only)
+DATA, FIN = 0, 1
 
-    # Padding payload to match target packet size
-    payload_len = packet_size - header_size
-    padding = b'A' * payload_len
 
-    print(f"[Client] Target Server: {server_ip}:{server_port}")
-    print(f"[Client] Sending {num_packets} packets | Size: {packet_size} bytes | Rate: {rate_pps} pps")
+def main():
+    p = argparse.ArgumentParser(description="UDP measurement client")
+    p.add_argument("--dst", required=True, help="server IP")
+    p.add_argument("--port", type=int, default=5001)
+    p.add_argument("--size", type=int, default=1000,
+                   help="UDP payload bytes per packet (min 9, keep <=1472 to avoid fragmentation)")
+    p.add_argument("--rate", type=float, default=1000, help="packets per second")
+    p.add_argument("--duration", type=float, default=10, help="seconds")
+    p.add_argument("--out", help="write results to this JSON file")
+    a = p.parse_args()
 
-    interval = 1.0 / rate_pps if rate_pps > 0 else 0
-    sent_packets = 0
+    if a.size < HDR.size:
+        sys.exit(f"--size must be at least {HDR.size} bytes")
 
-    start_time = time.time()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dest = (a.dst, a.port)
+    pad = b"\x00" * (a.size - HDR.size)
+    interval = 1.0 / a.rate
 
-    for seq_num in range(1, num_packets + 1):
-        send_timestamp = time.time()
-        header = struct.pack(header_format, seq_num, send_timestamp)
-        packet = header + padding
+    print(f"[client] sending to {a.dst}:{a.port}  size={a.size}B  "
+          f"rate={a.rate}pps  duration={a.duration}s", flush=True)
 
-        client_socket.sendto(packet, (server_ip, server_port))
-        sent_packets += 1
+    seq = 0
+    bytes_tx = 0
+    start = time.perf_counter()
+    next_t = start
+    while time.perf_counter() - start < a.duration:
+        pkt = HDR.pack(DATA, seq, 0) + pad
+        sock.sendto(pkt, dest)
+        seq += 1
+        bytes_tx += len(pkt)
 
-        # Control sending rate
-        if interval > 0:
-            time.sleep(interval)
+        next_t += interval
+        delay = next_t - time.perf_counter()
+        if delay > 0.002:
+            time.sleep(delay - 0.001)
+        while time.perf_counter() < next_t:  # spin for accurate pacing
+            pass
+    elapsed = time.perf_counter() - start
 
-    end_time = time.time()
-    total_time = end_time - start_time
-    print(f"[Client] Finished sending. Sent {sent_packets} packets in {total_time:.2f} seconds.")
-    client_socket.close()
+    # Tell the server how many packets we sent (repeated in case one is lost)
+    for _ in range(5):
+        sock.sendto(HDR.pack(FIN, 0, seq), dest)
+        time.sleep(0.05)
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: python3 client.py <SERVER_IP> [NUM_PACKETS] [PACKET_SIZE] [RATE_PPS]")
-        sys.exit(1)
+    mbps = bytes_tx * 8 / elapsed / 1e6
+    result = {
+        "role": "client",
+        "packets_sent": seq,
+        "bytes_sent": bytes_tx,
+        "payload_size": a.size,
+        "target_rate_pps": a.rate,
+        "actual_rate_pps": round(seq / elapsed, 2),
+        "duration_s": round(elapsed, 4),
+        "throughput_mbps": round(mbps, 4),
+    }
+    print("[client] ---- results ----", flush=True)
+    for k, v in result.items():
+        print(f"[client] {k}: {v}", flush=True)
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(result, f, indent=2)
+        print(f"[client] saved to {a.out}", flush=True)
 
-    s_ip = sys.argv[1]
-    n_pkts = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
-    p_size = int(sys.argv[3]) if len(sys.argv) > 3 else 1024
-    rate = int(sys.argv[4]) if len(sys.argv) > 4 else 100
 
-    run_client(s_ip, server_port=5000, num_packets=n_pkts, packet_size=p_size, rate_pps=rate)
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,4 @@
+from mininet.node import OVSSwitch, RemoteController
 from mininet.net import Mininet
 from mininet.node import OVSSwitch, Controller
 from mininet.cli import CLI
@@ -6,10 +7,9 @@ from mininet.log import setLogLevel
 def create_topology():
     setLogLevel('info')
     
-    net = Mininet(controller=Controller, switch=OVSSwitch)
+    net = Mininet(controller=lambda name: RemoteController(name, ip='127.0.0.1', port=6633), switch=OVSSwitch)
     
     print("*** Adding controller")
-    net.addController('c0')
     
     print("*** Adding hosts")
     h1 = net.addHost('h1', ip='10.0.0.1')
@@ -17,7 +17,7 @@ def create_topology():
     h3 = net.addHost('h3', ip='10.0.0.3')
     
     print("*** Adding Open vSwitch")
-    s1 = net.addSwitch('s1')
+    s1 = net.addSwitch('s1', protocols='OpenFlow13')
     
     print("*** Creating links")
     net.addLink(h1, s1)
